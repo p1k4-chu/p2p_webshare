@@ -1,7 +1,7 @@
 import { useEffect, useRef, useCallback } from 'react'
 import { io, Socket } from 'socket.io-client'
 
-const SIGNALING_URL = 'http://localhost:3001'
+const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL ?? 'http://localhost:3001'
 
 interface UseSignalingOptions {
   onPeerJoined?: () => void
