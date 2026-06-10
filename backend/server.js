@@ -8,7 +8,7 @@ const app = express();
 app.use(cors({
   origin: [
     'http://localhost:5173',
-    'https://p2p-webshare.vercel.app',
+    'https://p2p-webshare-lemon.vercel.app/',
   ]
 }))
 
@@ -18,7 +18,7 @@ const io = new Server(server, {
   cors: {
     origin: [
       'http://localhost:5173',                      // local dev
-      'https://p2p-webshare.vercel.app',            // your actual Vercel URL
+      'https://p2p-webshare-lemon.vercel.app/',            // your actual Vercel URL
     ],
     methods: ['GET', 'POST'],
   },
