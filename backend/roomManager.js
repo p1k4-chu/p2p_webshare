@@ -14,8 +14,27 @@ function getRoom(roomId) {
   return rooms.get(roomId) || null;
 }
 
+// Returns true if a room exists and has a sender registered
+function roomExists(roomId) {
+  const room = rooms.get(roomId);
+  return !!(room && room.sender);
+}
+
+// Sender re-registers after a disconnect without changing the room ID.
+// Replaces the sender entry; receiver slot is left untouched so a new
+// receiver can rejoin using the same share link.
+function rejoinRoom(roomId, socketId, socket) {
+  if (!rooms.has(roomId)) {
+    rooms.set(roomId, {});
+  }
+  const room = rooms.get(roomId);
+  // Clear any stale receiver from the previous session
+  room.sender = { socketId, socket };
+  delete room.receiver;
+  return room;
+}
+
 function removeFromRooms(socketId) {
-  // Find and clean up any room this socket was part of
   for (const [roomId, room] of rooms.entries()) {
     const isInRoom =
       room.sender?.socketId === socketId ||
@@ -34,4 +53,4 @@ function removeFromRooms(socketId) {
   return null;
 }
 
-module.exports = { joinRoom, getRoom, removeFromRooms };
+module.exports = { joinRoom, getRoom, roomExists, rejoinRoom, removeFromRooms };

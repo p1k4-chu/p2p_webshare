@@ -2,7 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
-const { joinRoom, getRoom, removeFromRooms } = require('./roomManager');
+const { joinRoom, getRoom, roomExists, rejoinRoom, removeFromRooms } = require('./roomManager');
 
 const app = express();
 app.use(cors());
@@ -23,7 +23,7 @@ app.get('/', (req, res) => {
 io.on('connection', (socket) => {
   console.log(`[+] Socket connected: ${socket.id}`);
 
-  // Sender creates a room
+  // Sender creates a fresh room
   socket.on('create-room', ({ roomId }) => {
     console.log(`[Room] Sender ${socket.id} created room: ${roomId}`);
     joinRoom(roomId, 'sender', socket.id, socket);
@@ -31,30 +31,39 @@ io.on('connection', (socket) => {
     socket.emit('room-created', { roomId });
   });
 
+  // Sender re-registers after a disconnect (same roomId, new socket)
+  socket.on('rejoin-room', ({ roomId }) => {
+    console.log(`[Room] Sender ${socket.id} rejoined room: ${roomId}`);
+    rejoinRoom(roomId, socket.id, socket);
+    socket.join(roomId);
+    socket.emit('room-rejoined', { roomId });
+  });
+
   // Receiver joins a room
   socket.on('join-room', ({ roomId }) => {
-    const room = getRoom(roomId);
-    if (!room || !room.sender) {
-      socket.emit('room-error', { message: 'Room not found or sender not ready.' });
+    if (!roomExists(roomId)) {
+      // Room never existed or sender already left — tell the receiver clearly
+      socket.emit('room-not-found', { roomId });
+      console.log(`[Room] join-room failed — room not found: ${roomId}`);
       return;
     }
+
+    const room = getRoom(roomId);
     console.log(`[Room] Receiver ${socket.id} joined room: ${roomId}`);
     joinRoom(roomId, 'receiver', socket.id, socket);
     socket.join(roomId);
 
-    // Tell the sender someone joined
+    // Tell the sender a peer has joined
     room.sender.socket.emit('peer-joined', { roomId });
     socket.emit('room-joined', { roomId });
   });
 
-  // Relay WebRTC signaling messages between peers
-  // These are: offer, answer, ice-candidate
+  // Relay WebRTC signaling messages (offer / answer / ice-candidate)
   socket.on('signal', ({ roomId, type, data }) => {
     console.log(`[Signal] type="${type}" in room: ${roomId}`);
     const room = getRoom(roomId);
     if (!room) return;
 
-    // Forward to the other peer
     const isSender = room.sender?.socketId === socket.id;
     const target = isSender ? room.receiver : room.sender;
 
@@ -63,7 +72,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Handle disconnects
+  // Clean up on disconnect and notify the surviving peer
   socket.on('disconnect', () => {
     console.log(`[-] Socket disconnected: ${socket.id}`);
     const result = removeFromRooms(socket.id);

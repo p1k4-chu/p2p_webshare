@@ -1,5 +1,7 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import DropZone from '../components/DropZone'
+import { TransferProgressPanel } from '../components/TransferProgressPanel'
+import { QRCode } from '../components/QRCode'
 import { useSignaling } from '../hooks/useSignaling'
 import { useWebRTC } from '../hooks/useWebRTC'
 import type { TransferProgress } from '../hooks/useWebRTC'
@@ -19,19 +21,39 @@ export default function Home() {
   const [roomId] = useState(generateRoomId)
   const [progress, setProgress] = useState<TransferProgress | null>(null)
   const [transferError, setTransferError] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [showQR, setShowQR] = useState(false)
+  const [tabWarning, setTabWarning] = useState(false)
 
-  // Stable forwarder so useSignaling's onSignal doesn't need handleSignal
-  // at declaration time — reads it when called
+  // Visibility warning: browsers may throttle background tabs mid-transfer
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        (status === 'transferring' || status === 'connected')
+      ) {
+        setTabWarning(true)
+      } else {
+        setTabWarning(false)
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => document.removeEventListener('visibilitychange', handleVisibility)
+  }, [status])
+
   const signalForwarder = useCallback((type: string, data: unknown) => {
     handleSignal(type, data)
   }, [])
 
-  const { sendSignal, createRoom } = useSignaling({
+  const { sendSignal, createRoom, rejoinRoom } = useSignaling({
     onPeerJoined: () => {
       setStatus('connecting')
       startAsInitiator()
     },
-    onPeerDisconnected: () => setStatus('disconnected'),
+    onPeerDisconnected: () => {
+      setStatus('disconnected')
+      cleanup()
+    },
     onSignal: signalForwarder,
   })
 
@@ -42,24 +64,19 @@ export default function Home() {
         cleanup()
       }
     },
-    // Channel opens → immediately start sending the file
     onDataChannelOpen: () => {
       setStatus('connected')
-      if (selectedFile) {
-        sendFile(selectedFile)
-      }
+      if (selectedFile) sendFile(selectedFile)
     },
     onTransferProgress: (p) => {
       setProgress(p)
       if (status !== 'transferring') setStatus('transferring')
     },
     onTransferComplete: (success) => {
+      setStatus(success ? 'done' : 'error')
       if (success) {
-        setStatus('done')
-        // Update progress to show verified checkmark on sender side
-        setProgress((prev) => prev ? { ...prev, verified: success } : prev)
+        setProgress((prev) => prev ? { ...prev, verified: true } : prev)
       } else {
-        setStatus('error')
         setTransferError('Transfer failed: SHA-256 mismatch on receiver side.')
       }
     },
@@ -71,6 +88,7 @@ export default function Home() {
     setStatus('idle')
     setProgress(null)
     setTransferError('')
+    setTabWarning(false)
   }, [])
 
   const handleGenerateLink = () => {
@@ -80,7 +98,22 @@ export default function Home() {
     setStatus('waiting')
   }
 
-  const handleCopyLink = () => navigator.clipboard.writeText(shareLink)
+  // Re-share: re-register the same room and wait for the receiver to rejoin.
+  // The share link URL hasn't changed so the receiver just needs to refresh.
+  const handleReshare = () => {
+    cleanup()
+    setProgress(null)
+    setTransferError('')
+    setTabWarning(false)
+    rejoinRoom(roomId)
+    setStatus('waiting')
+  }
+
+  const handleCopyLink = () => {
+    navigator.clipboard.writeText(shareLink)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2000)
+  }
 
   const statusConfig: Record<Status, { color: string; text: string }> = {
     idle:         { color: 'bg-gray-500',                 text: '' },
@@ -93,6 +126,9 @@ export default function Home() {
     disconnected: { color: 'bg-red-400',                  text: 'Peer disconnected.' },
   }
 
+  const showProgress =
+    progress !== null && (status === 'transferring' || status === 'done' || status === 'error')
+
   return (
     <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center p-6">
       <div className="w-full max-w-lg space-y-8">
@@ -103,6 +139,13 @@ export default function Home() {
             Drop a file. Share the link. Direct browser-to-browser transfer.
           </p>
         </div>
+
+        {/* Tab-hidden warning */}
+        {tabWarning && (
+          <div className="bg-yellow-900/50 border border-yellow-600 rounded-xl px-4 py-3 text-yellow-300 text-sm text-center">
+            ⚠️ Keep this tab active during transfer — browsers may throttle background tabs.
+          </div>
+        )}
 
         <DropZone onFileDrop={handleFileDrop} />
 
@@ -126,16 +169,31 @@ export default function Home() {
 
         {shareLink && (
           <div className="space-y-4">
+            {/* Link row */}
             <div className="bg-gray-800 rounded-xl p-4 flex items-center gap-3">
               <p className="text-sm text-indigo-300 truncate flex-1">{shareLink}</p>
               <button
                 onClick={handleCopyLink}
                 className="text-xs bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 rounded-lg transition-colors shrink-0"
               >
-                Copy
+                {copied ? 'Copied!' : 'Copy'}
+              </button>
+              <button
+                onClick={() => setShowQR((v) => !v)}
+                className="text-xs bg-gray-700 hover:bg-gray-600 px-3 py-1.5 rounded-lg transition-colors shrink-0"
+              >
+                QR
               </button>
             </div>
 
+            {/* QR code */}
+            {showQR && (
+              <div className="flex justify-center bg-gray-800 rounded-xl p-4">
+                <QRCode value={shareLink} size={160} />
+              </div>
+            )}
+
+            {/* Status indicator */}
             {status !== 'idle' && (
               <div className="flex items-center gap-2">
                 <div className={`w-2 h-2 rounded-full shrink-0 ${statusConfig[status].color}`} />
@@ -143,54 +201,24 @@ export default function Home() {
               </div>
             )}
 
-            {progress && (status === 'transferring' || status === 'done') && (
-              <TransferProgressPanel progress={progress} role="sender" />
+            {/* Re-share button after disconnect */}
+            {status === 'disconnected' && (
+              <button
+                onClick={handleReshare}
+                className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-3 rounded-xl transition-colors"
+              >
+                Re-share (receiver can rejoin with same link)
+              </button>
+            )}
+
+            {/* Progress panel */}
+            {showProgress && (
+              <TransferProgressPanel progress={progress!} role="sender" />
             )}
           </div>
         )}
 
       </div>
-    </div>
-  )
-}
-
-// ── Reusable progress panel — imported by Room.tsx too ───────────────────────
-export function TransferProgressPanel({
-  progress,
-  role,
-}: {
-  progress: TransferProgress
-  role: 'sender' | 'receiver'
-}) {
-  const pct = progress.percentComplete
-  const chunks = role === 'sender' ? progress.chunksSent : progress.chunksReceived
-
-  return (
-    <div className="bg-gray-800 rounded-xl p-5 space-y-4">
-      <div className="flex justify-between text-sm">
-        <span className="text-white font-medium truncate max-w-[60%]">{progress.fileName}</span>
-        <span className="text-gray-400">{(progress.fileSize / (1024 * 1024)).toFixed(2)} MB</span>
-      </div>
-
-      <div className="w-full bg-gray-700 rounded-full h-2.5">
-        <div
-          className="bg-indigo-500 h-2.5 rounded-full transition-all duration-300"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-
-      <div className="flex justify-between text-xs text-gray-400">
-        <span>{pct}%</span>
-        <span>{progress.speedMBps > 0 ? `${progress.speedMBps} MB/s` : '—'}</span>
-        <span>{chunks} / {progress.totalChunks} chunks</span>
-      </div>
-
-      {progress.verified === true && (
-        <p className="text-green-400 text-xs text-center">✓ SHA-256 verified — file intact</p>
-      )}
-      {progress.verified === false && (
-        <p className="text-red-400 text-xs text-center">✗ SHA-256 mismatch — file corrupted</p>
-      )}
     </div>
   )
 }

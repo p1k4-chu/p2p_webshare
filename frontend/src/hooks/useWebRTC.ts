@@ -6,7 +6,6 @@ const ICE_SERVERS = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
 }
 
-// ── Message types sent over the data channel ─────────────────────────────────
 export interface MetadataMessage {
   type: 'metadata'
   fileName: string
@@ -24,16 +23,15 @@ export interface VerifiedMessage {
   success: boolean
 }
 
-// ── Transfer progress info surfaced to the UI ─────────────────────────────────
 export interface TransferProgress {
   fileName: string
   fileSize: number
   totalChunks: number
-  chunksReceived: number   // receiver-side
-  chunksSent: number       // sender-side
+  chunksReceived: number
+  chunksSent: number
   percentComplete: number
   speedMBps: number
-  verified: boolean | null // null = not checked yet
+  verified: boolean | null
 }
 
 interface UseWebRTCOptions {
@@ -41,10 +39,14 @@ interface UseWebRTCOptions {
   onDataChannelOpen?: (channel: RTCDataChannel) => void
   onTransferProgress?: (progress: TransferProgress) => void
   onTransferComplete?: (success: boolean, fileName: string) => void
+  // Fires if the data channel opens but no metadata arrives within 12 seconds.
+  // Typically means the sender connected but crashed before sending anything.
+  onMetadataTimeout?: () => void
 }
 
-// How much the data channel send-buffer is allowed to fill before we pause
-const MAX_BUFFER = 256 * 1024 // 256KB
+const MAX_BUFFER = 256 * 1024
+// How long (ms) after channel open before we give up waiting for metadata
+const METADATA_TIMEOUT_MS = 12_000
 
 export function useWebRTC(
   sendSignal: (type: string, data: unknown) => void,
@@ -56,26 +58,32 @@ export function useWebRTC(
   const iceCandidateBuffer = useRef<RTCIceCandidateInit[]>([])
   const remoteDescriptionSet = useRef(false)
 
-  // ── Callback refs (avoids stale closures) ────────────────────────────────
+  // Timeout handle — cleared when metadata arrives
+  const metadataTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // Callback refs
   const onConnectionStateChangeRef = useRef(options.onConnectionStateChange)
   const onDataChannelOpenRef = useRef(options.onDataChannelOpen)
   const onTransferProgressRef = useRef(options.onTransferProgress)
   const onTransferCompleteRef = useRef(options.onTransferComplete)
+  const onMetadataTimeoutRef = useRef(options.onMetadataTimeout)
 
   const updateRefs = useCallback(() => {
     onConnectionStateChangeRef.current = options.onConnectionStateChange
     onDataChannelOpenRef.current = options.onDataChannelOpen
     onTransferProgressRef.current = options.onTransferProgress
     onTransferCompleteRef.current = options.onTransferComplete
+    onMetadataTimeoutRef.current = options.onMetadataTimeout
   }, [
     options.onConnectionStateChange,
     options.onDataChannelOpen,
     options.onTransferProgress,
     options.onTransferComplete,
+    options.onMetadataTimeout,
   ])
   updateRefs()
 
-  // ── Receiver-side state ───────────────────────────────────────────────────
+  // Receiver-side state
   const receiverStateRef = useRef<{
     fileName: string
     fileSize: number
@@ -88,7 +96,7 @@ export function useWebRTC(
     transferStartTime: number
   } | null>(null)
 
-  // ── Sender-side state ─────────────────────────────────────────────────────
+  // Sender-side state
   const senderStateRef = useRef<{
     file: File
     totalChunks: number
@@ -97,7 +105,6 @@ export function useWebRTC(
     bytesSentLastSecond: number
   } | null>(null)
 
-  // Stores the last sent file's name so the verified callback can reference it
   const lastSentFileNameRef = useRef<string>('')
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -105,7 +112,6 @@ export function useWebRTC(
   // ─────────────────────────────────────────────────────────────────────────
   const handleIncomingMessage = useCallback(async (event: MessageEvent) => {
 
-    // ── Binary message → it's a file chunk ──────────────────────────────
     if (event.data instanceof ArrayBuffer) {
       const state = receiverStateRef.current
       if (!state) return
@@ -125,13 +131,12 @@ export function useWebRTC(
         chunksReceived: state.chunksReceived,
         chunksSent: 0,
         percentComplete,
-        speedMBps: 0, // updated by interval
+        speedMBps: 0,
         verified: null,
       })
       return
     }
 
-    // ── JSON message → metadata or done ─────────────────────────────────
     let message: MetadataMessage | DoneMessage | VerifiedMessage
     try {
       message = JSON.parse(event.data as string)
@@ -141,9 +146,14 @@ export function useWebRTC(
     }
 
     if (message.type === 'metadata') {
+      // ── Metadata arrived — cancel the "silent hang" timeout ──────────
+      if (metadataTimeoutRef.current) {
+        clearTimeout(metadataTimeoutRef.current)
+        metadataTimeoutRef.current = null
+      }
+
       console.log('[Transfer] Metadata received:', message)
 
-      // Start speed tracking interval
       const intervalId = setInterval(() => {
         const state = receiverStateRef.current
         if (!state) return
@@ -180,15 +190,11 @@ export function useWebRTC(
       const state = receiverStateRef.current
       if (!state) return
 
-      // Stop speed interval
       if (state.speedIntervalId) clearInterval(state.speedIntervalId)
 
       console.log('[Transfer] All chunks received. Reassembling...')
-
-      // ── Reassemble all chunks into one Blob ──────────────────────────
       const blob = new Blob(state.chunkBuffer)
 
-      // ── Verify SHA-256 ────────────────────────────────────────────────
       console.log('[Transfer] Verifying SHA-256...')
       const assembledFile = new File([blob], state.fileName)
       const computedHash = await computeSHA256(assembledFile)
@@ -211,11 +217,9 @@ export function useWebRTC(
 
       onTransferCompleteRef.current?.(verified, state.fileName)
 
-      // Notify the sender of verification result
       const verifiedMsg: VerifiedMessage = { type: 'verified', success: verified }
       dataChannelRef.current?.send(JSON.stringify(verifiedMsg))
 
-      // ── Trigger auto-download if verified ────────────────────────────
       if (verified) {
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
@@ -228,6 +232,7 @@ export function useWebRTC(
 
       receiverStateRef.current = null
     }
+
     if (message.type === 'verified') {
       const msg = message as VerifiedMessage
       onTransferCompleteRef.current?.(msg.success, lastSentFileNameRef.current)
@@ -247,12 +252,10 @@ export function useWebRTC(
     const totalChunks = getTotalChunks(file.size)
     console.log(`[Transfer] Starting. File: ${file.name}, Chunks: ${totalChunks}`)
 
-    // ── Compute hash before sending anything ─────────────────────────────
     console.log('[Transfer] Computing SHA-256...')
     const sha256 = await computeSHA256(file)
     console.log('[Transfer] SHA-256:', sha256)
 
-    // ── Set up sender speed tracking ──────────────────────────────────────
     senderStateRef.current = {
       file,
       totalChunks,
@@ -280,7 +283,6 @@ export function useWebRTC(
 
     senderStateRef.current.speedIntervalId = speedInterval
 
-    // ── Send metadata first ───────────────────────────────────────────────
     const metadata: MetadataMessage = {
       type: 'metadata',
       fileName: file.name,
@@ -291,9 +293,7 @@ export function useWebRTC(
     channel.send(JSON.stringify(metadata))
     console.log('[Transfer] Metadata sent.')
 
-    // ── Send chunks with buffer overflow protection ───────────────────────
     for (let i = 0; i < totalChunks; i++) {
-      // If the buffer is too full, wait for it to drain before continuing
       if (channel.bufferedAmount > MAX_BUFFER) {
         await new Promise<void>((resolve) => {
           channel.bufferedAmountLowThreshold = MAX_BUFFER / 2
@@ -314,12 +314,10 @@ export function useWebRTC(
       }
     }
 
-    // ── Signal end of transfer ────────────────────────────────────────────
     const doneMessage: DoneMessage = { type: 'done' }
     channel.send(JSON.stringify(doneMessage))
     console.log('[Transfer] Done message sent.')
 
-    // Clean up sender state
     if (senderStateRef.current?.speedIntervalId) {
       clearInterval(senderStateRef.current.speedIntervalId)
     }
@@ -334,12 +332,12 @@ export function useWebRTC(
       speedMBps: 0,
       verified: null,
     })
-    lastSentFileNameRef.current = file.name  // save before clearing
+    lastSentFileNameRef.current = file.name
     senderStateRef.current = null
   }, [])
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Shared peer connection setup (unchanged from Phase 2)
+  // Shared peer connection setup
   // ─────────────────────────────────────────────────────────────────────────
   const setupPeerConnection = useCallback((pc: RTCPeerConnection) => {
     pc.onicecandidate = (event) => {
@@ -366,8 +364,7 @@ export function useWebRTC(
 
     const channel = pc.createDataChannel('fileTransfer')
     dataChannelRef.current = channel
-
-    channel.binaryType = 'arraybuffer' // ensure chunks arrive as ArrayBuffer
+    channel.binaryType = 'arraybuffer'
 
     channel.onopen = () => {
       console.log('[DataChannel] Open (sender)')
@@ -383,7 +380,7 @@ export function useWebRTC(
   }, [setupPeerConnection, sendSignal, handleIncomingMessage])
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Handles all incoming signaling messages
+  // Handle all incoming signaling messages
   // ─────────────────────────────────────────────────────────────────────────
   const handleSignal = useCallback(async (type: string, data: unknown) => {
     console.log('[Signal received]', type)
@@ -396,12 +393,19 @@ export function useWebRTC(
       pc.ondatachannel = (event) => {
         const channel = event.channel
         dataChannelRef.current = channel
-
-        channel.binaryType = 'arraybuffer' // critical: receive chunks as ArrayBuffer
+        channel.binaryType = 'arraybuffer'
 
         channel.onopen = () => {
           console.log('[DataChannel] Open (receiver)')
           onDataChannelOpenRef.current?.(channel)
+
+          // Start the metadata-arrival watchdog.
+          // If no metadata comes within METADATA_TIMEOUT_MS, the sender
+          // probably crashed immediately after connecting.
+          metadataTimeoutRef.current = setTimeout(() => {
+            console.warn('[Transfer] Metadata timeout — sender may have crashed.')
+            onMetadataTimeoutRef.current?.()
+          }, METADATA_TIMEOUT_MS)
         }
         channel.onmessage = (e) => handleIncomingMessage(e)
         channel.onerror = (e) => console.error('[DataChannel] Error:', e)
@@ -444,7 +448,15 @@ export function useWebRTC(
     }
   }, [setupPeerConnection, sendSignal, handleIncomingMessage])
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Cleanup — safe to call multiple times
+  // ─────────────────────────────────────────────────────────────────────────
   const cleanup = useCallback(() => {
+    // Clear the metadata watchdog if it's still pending
+    if (metadataTimeoutRef.current) {
+      clearTimeout(metadataTimeoutRef.current)
+      metadataTimeoutRef.current = null
+    }
     if (senderStateRef.current?.speedIntervalId) {
       clearInterval(senderStateRef.current.speedIntervalId)
     }

@@ -7,25 +7,27 @@ interface UseSignalingOptions {
   onPeerJoined?: () => void
   onPeerDisconnected?: () => void
   onSignal?: (type: string, data: unknown) => void
+  onRoomNotFound?: (roomId: string) => void
 }
 
 export function useSignaling(options: UseSignalingOptions) {
   const socketRef = useRef<Socket | null>(null)
   const roomIdRef = useRef<string | null>(null)
 
-  // Store latest callbacks in refs so they never go stale
-  // inside socket event listeners
+  // Callback refs — never go stale inside socket listeners
   const onPeerJoinedRef = useRef(options.onPeerJoined)
   const onPeerDisconnectedRef = useRef(options.onPeerDisconnected)
   const onSignalRef = useRef(options.onSignal)
+  const onRoomNotFoundRef = useRef(options.onRoomNotFound)
 
   useEffect(() => {
     onPeerJoinedRef.current = options.onPeerJoined
     onPeerDisconnectedRef.current = options.onPeerDisconnected
     onSignalRef.current = options.onSignal
+    onRoomNotFoundRef.current = options.onRoomNotFound
   })
 
-  // Connect and set up all event listeners once
+  // Connect once on mount and register all server-event listeners
   useEffect(() => {
     const socket = io(SIGNALING_URL)
     socketRef.current = socket
@@ -38,16 +40,20 @@ export function useSignaling(options: UseSignalingOptions) {
       onPeerDisconnectedRef.current?.()
     })
 
-    // All WebRTC signaling messages come through this single event
     socket.on('signal', ({ type, data }: { type: string; data: unknown }) => {
       onSignalRef.current?.(type, data)
+    })
+
+    // Fired when a receiver opens a link for a room that no longer exists
+    socket.on('room-not-found', ({ roomId }: { roomId: string }) => {
+      onRoomNotFoundRef.current?.(roomId)
     })
 
     return () => {
       socket.disconnect()
       socketRef.current = null
     }
-  }, []) // runs once on mount
+  }, [])
 
   const createRoom = useCallback((roomId: string) => {
     roomIdRef.current = roomId
@@ -59,7 +65,12 @@ export function useSignaling(options: UseSignalingOptions) {
     socketRef.current?.emit('join-room', { roomId })
   }, [])
 
-  // Used to forward WebRTC negotiation messages to the other peer
+  // Sender re-registers after a disconnect — same roomId, new socket session
+  const rejoinRoom = useCallback((roomId: string) => {
+    roomIdRef.current = roomId
+    socketRef.current?.emit('rejoin-room', { roomId })
+  }, [])
+
   const sendSignal = useCallback((type: string, data: unknown) => {
     socketRef.current?.emit('signal', {
       roomId: roomIdRef.current,
@@ -68,5 +79,5 @@ export function useSignaling(options: UseSignalingOptions) {
     })
   }, [])
 
-  return { createRoom, joinRoom, sendSignal }
+  return { createRoom, joinRoom, rejoinRoom, sendSignal }
 }
