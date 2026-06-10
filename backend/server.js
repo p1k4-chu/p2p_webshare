@@ -5,13 +5,21 @@ const cors = require('cors');
 const { joinRoom, getRoom, roomExists, rejoinRoom, removeFromRooms } = require('./roomManager');
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin: [
+    'http://localhost:5173',
+    'https://p2p-webshare.vercel.app',
+  ]
+}))
 
 const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: [
+      'http://localhost:5173',                      // local dev
+      'https://p2p-webshare.vercel.app',            // your actual Vercel URL
+    ],
     methods: ['GET', 'POST'],
   },
 });
