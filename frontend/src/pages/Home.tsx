@@ -1,19 +1,56 @@
 import { useState, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { io } from 'socket.io-client'
 import DropZone from '../components/DropZone'
-
-const SIGNALING_URL = 'http://localhost:3001'
+import { useSignaling } from '../hooks/useSignaling'
+import { useWebRTC } from '../hooks/useWebRTC'
 
 function generateRoomId(): string {
   return Math.random().toString(36).substring(2, 10)
 }
 
+type Status = 'idle' | 'waiting' | 'connecting' | 'connected' | 'disconnected'
+
 export default function Home() {
-  const navigate = useNavigate()
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
-  const [shareLink, setShareLink] = useState<string>('')
-  const [status, setStatus] = useState<string>('idle')
+  const [shareLink, setShareLink] = useState('')
+  const [status, setStatus] = useState<Status>('idle')
+  const [roomId] = useState(generateRoomId)
+
+  // ── Step 1: declare a stable ref-based signal forwarder ─────
+  // We need to pass onSignal to useSignaling, but handleSignal
+  // comes from useWebRTC which isn't declared yet.
+  // Solution: use a callback that reads handleSignal at call time,
+  // not at declaration time — by the time it's called, everything is ready.
+  const signalForwarder = useCallback((type: string, data: unknown) => {
+    handleSignal(type, data)
+  }, [])
+
+  // ── Step 2: useSignaling — uses signalForwarder, not handleSignal directly
+  const { sendSignal, createRoom } = useSignaling({
+    onPeerJoined: () => {
+      setStatus('connecting')
+      startAsInitiator()
+    },
+    onPeerDisconnected: () => setStatus('disconnected'),
+    onSignal: signalForwarder,
+  })
+
+  // ── Step 3: useWebRTC — declared after useSignaling, no issue now
+  const { startAsInitiator, handleSignal, cleanup } = useWebRTC(sendSignal, {
+    onConnectionStateChange: (state) => {
+      if (state === 'connected') setStatus('connected')
+      if (state === 'disconnected' || state === 'failed') {
+        setStatus('disconnected')
+        cleanup()
+      }
+    },
+    onDataChannelOpen: () => {
+      console.log('[Home] Data channel is open — ready to send file')
+      setStatus('connected')
+    },
+    onDataChannelMessage: (event) => {
+      console.log('[Home] Message received:', event.data)
+    },
+  })
 
   const handleFileDrop = useCallback((file: File) => {
     setSelectedFile(file)
@@ -23,41 +60,26 @@ export default function Home() {
 
   const handleGenerateLink = () => {
     if (!selectedFile) return
-
-    const roomId = generateRoomId()
-    const socket = io(SIGNALING_URL)
-
-    socket.on('connect', () => {
-      console.log('Connected to signaling server:', socket.id)
-      socket.emit('create-room', { roomId })
-    })
-
-    socket.on('room-created', () => {
-      const link = `${window.location.origin}/room/${roomId}`
-      setShareLink(link)
-      setStatus('waiting')
-      console.log('Room created. Share link:', link)
-    })
-
-    socket.on('peer-joined', () => {
-      setStatus('peer-joined')
-      console.log('A receiver has joined the room!')
-    })
-
-    socket.on('peer-disconnected', () => {
-      setStatus('peer-disconnected')
-    })
+    createRoom(roomId)
+    const link = `${window.location.origin}/room/${roomId}`
+    setShareLink(link)
+    setStatus('waiting')
   }
 
-  const handleCopyLink = () => {
-    navigator.clipboard.writeText(shareLink)
+  const handleCopyLink = () => navigator.clipboard.writeText(shareLink)
+
+  const statusConfig = {
+    idle:         { color: 'bg-gray-500',                 text: '' },
+    waiting:      { color: 'bg-yellow-400 animate-pulse', text: 'Waiting for receiver to open the link...' },
+    connecting:   { color: 'bg-blue-400 animate-pulse',   text: 'Peer found — establishing WebRTC connection...' },
+    connected:    { color: 'bg-green-400',                text: 'Connected! Ready to transfer.' },
+    disconnected: { color: 'bg-red-400',                  text: 'Peer disconnected.' },
   }
 
   return (
     <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center p-6">
       <div className="w-full max-w-lg space-y-8">
 
-        {/* Header */}
         <div className="text-center space-y-2">
           <h1 className="text-4xl font-bold tracking-tight">P2P WebShare</h1>
           <p className="text-gray-400 text-sm">
@@ -65,10 +87,8 @@ export default function Home() {
           </p>
         </div>
 
-        {/* Drop Zone */}
         <DropZone onFileDrop={handleFileDrop} />
 
-        {/* File Info */}
         {selectedFile && (
           <div className="bg-gray-800 rounded-xl p-4 space-y-1">
             <p className="text-sm font-medium text-white truncate">{selectedFile.name}</p>
@@ -78,7 +98,6 @@ export default function Home() {
           </div>
         )}
 
-        {/* Generate Link Button */}
         {selectedFile && !shareLink && (
           <button
             onClick={handleGenerateLink}
@@ -88,7 +107,6 @@ export default function Home() {
           </button>
         )}
 
-        {/* Share Link */}
         {shareLink && (
           <div className="space-y-3">
             <div className="bg-gray-800 rounded-xl p-4 flex items-center gap-3">
@@ -101,18 +119,12 @@ export default function Home() {
               </button>
             </div>
 
-            {/* Status Badge */}
-            <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${
-                status === 'peer-joined' ? 'bg-green-400' :
-                status === 'peer-disconnected' ? 'bg-red-400' : 'bg-yellow-400 animate-pulse'
-              }`} />
-              <p className="text-sm text-gray-400">
-                {status === 'waiting' && 'Waiting for receiver to open the link...'}
-                {status === 'peer-joined' && 'Receiver connected! Ready to transfer.'}
-                {status === 'peer-disconnected' && 'Receiver disconnected.'}
-              </p>
-            </div>
+            {status !== 'idle' && (
+              <div className="flex items-center gap-2">
+                <div className={`w-2 h-2 rounded-full shrink-0 ${statusConfig[status].color}`} />
+                <p className="text-sm text-gray-400">{statusConfig[status].text}</p>
+              </div>
+            )}
           </div>
         )}
 
