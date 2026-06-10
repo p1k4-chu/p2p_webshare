@@ -123,8 +123,6 @@ export default function Room() {
     progress !== null &&
     (status === 'receiving' || status === 'verifying' || status === 'done' || status === 'error')
 
-  const isTerminal = ['done', 'error', 'disconnected', 'not-found', 'timeout'].includes(status)
-
   return (
     <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center p-6">
       <div className="w-full max-w-lg space-y-6 text-center">
