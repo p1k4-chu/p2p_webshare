@@ -10,28 +10,38 @@ app.use(cors({
     'http://localhost:5173',
     'https://p2p-webshare-lemon.vercel.app',
   ]
-}))
+}));
 
 const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
     origin: [
-      'http://localhost:5173',                      // local dev
-      'https://p2p-webshare-lemon.vercel.app',      // Vercel URL
+      'http://localhost:5173',
+      'https://p2p-webshare-lemon.vercel.app',
     ],
     methods: ['GET', 'POST'],
   },
+  // ── Keep-alive ping ────────────────────────────────────────────────────────
+  // Sends a ping every 25s and waits 10s for pong.
+  // If no pong arrives, socket is considered dead and disconnected cleanly.
+  // This prevents Render and mobile networks from silently dropping idle sockets.
+  pingInterval: 25000,
+  pingTimeout: 10000,
 });
 
 app.get('/', (req, res) => {
   res.send('P2P WebShare Signaling Server is running.');
 });
 
+// Health check endpoint — keeps Render free tier awake
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', rooms: io.sockets.adapter.rooms.size });
+});
+
 io.on('connection', (socket) => {
   console.log(`[+] Socket connected: ${socket.id}`);
 
-  // Sender creates a fresh room
   socket.on('create-room', ({ roomId }) => {
     console.log(`[Room] Sender ${socket.id} created room: ${roomId}`);
     joinRoom(roomId, 'sender', socket.id, socket);
@@ -39,7 +49,6 @@ io.on('connection', (socket) => {
     socket.emit('room-created', { roomId });
   });
 
-  // Sender re-registers after a disconnect (same roomId, new socket)
   socket.on('rejoin-room', ({ roomId }) => {
     console.log(`[Room] Sender ${socket.id} rejoined room: ${roomId}`);
     rejoinRoom(roomId, socket.id, socket);
@@ -47,10 +56,8 @@ io.on('connection', (socket) => {
     socket.emit('room-rejoined', { roomId });
   });
 
-  // Receiver joins a room
   socket.on('join-room', ({ roomId }) => {
     if (!roomExists(roomId)) {
-      // Room never existed or sender already left — tell the receiver clearly
       socket.emit('room-not-found', { roomId });
       console.log(`[Room] join-room failed — room not found: ${roomId}`);
       return;
@@ -61,12 +68,10 @@ io.on('connection', (socket) => {
     joinRoom(roomId, 'receiver', socket.id, socket);
     socket.join(roomId);
 
-    // Tell the sender a peer has joined
     room.sender.socket.emit('peer-joined', { roomId });
     socket.emit('room-joined', { roomId });
   });
 
-  // Relay WebRTC signaling messages (offer / answer / ice-candidate)
   socket.on('signal', ({ roomId, type, data }) => {
     console.log(`[Signal] type="${type}" in room: ${roomId}`);
     const room = getRoom(roomId);
@@ -80,7 +85,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Clean up on disconnect and notify the surviving peer
   socket.on('disconnect', () => {
     console.log(`[-] Socket disconnected: ${socket.id}`);
     const result = removeFromRooms(socket.id);

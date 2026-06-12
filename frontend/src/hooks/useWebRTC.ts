@@ -1,5 +1,6 @@
 import { useRef, useCallback } from 'react'
 import { computeSHA256 } from '../utils/crypto'
+import { encryptChunk, decryptChunk } from '../utils/crypto'
 import { getChunk, getTotalChunks } from '../utils/fileChunker'
 
 const ICE_SERVERS = {
@@ -12,6 +13,7 @@ export interface MetadataMessage {
   fileSize: number
   totalChunks: number
   sha256: string
+  encrypted: boolean   // NEW — receiver needs to know whether to decrypt
 }
 
 export interface DoneMessage {
@@ -39,13 +41,15 @@ interface UseWebRTCOptions {
   onDataChannelOpen?: (channel: RTCDataChannel) => void
   onTransferProgress?: (progress: TransferProgress) => void
   onTransferComplete?: (success: boolean, fileName: string) => void
-  // Fires if the data channel opens but no metadata arrives within 12 seconds.
-  // Typically means the sender connected but crashed before sending anything.
   onMetadataTimeout?: () => void
+  // NEW: called when transfer is complete and blob is ready.
+  // Instead of auto-downloading, we hand the blob + filename to the UI.
+  onBlobReady?: (blob: Blob, fileName: string) => void
+  // Ref holding the AES-GCM key (set by Home for sender, by Room for receiver)
+  encryptionKeyRef?: React.MutableRefObject<CryptoKey | null>
 }
 
 const MAX_BUFFER = 256 * 1024
-// How long (ms) after channel open before we give up waiting for metadata
 const METADATA_TIMEOUT_MS = 12_000
 
 export function useWebRTC(
@@ -57,16 +61,16 @@ export function useWebRTC(
 
   const iceCandidateBuffer = useRef<RTCIceCandidateInit[]>([])
   const remoteDescriptionSet = useRef(false)
-
-  // Timeout handle — cleared when metadata arrives
   const metadataTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Callback refs
+  // Callback refs — keeps closures fresh without re-creating functions
   const onConnectionStateChangeRef = useRef(options.onConnectionStateChange)
   const onDataChannelOpenRef = useRef(options.onDataChannelOpen)
   const onTransferProgressRef = useRef(options.onTransferProgress)
   const onTransferCompleteRef = useRef(options.onTransferComplete)
   const onMetadataTimeoutRef = useRef(options.onMetadataTimeout)
+  const onBlobReadyRef = useRef(options.onBlobReady)
+  const encryptionKeyRef = options.encryptionKeyRef
 
   const updateRefs = useCallback(() => {
     onConnectionStateChangeRef.current = options.onConnectionStateChange
@@ -74,12 +78,14 @@ export function useWebRTC(
     onTransferProgressRef.current = options.onTransferProgress
     onTransferCompleteRef.current = options.onTransferComplete
     onMetadataTimeoutRef.current = options.onMetadataTimeout
+    onBlobReadyRef.current = options.onBlobReady
   }, [
     options.onConnectionStateChange,
     options.onDataChannelOpen,
     options.onTransferProgress,
     options.onTransferComplete,
     options.onMetadataTimeout,
+    options.onBlobReady,
   ])
   updateRefs()
 
@@ -89,6 +95,7 @@ export function useWebRTC(
     fileSize: number
     totalChunks: number
     expectedHash: string
+    encrypted: boolean
     chunkBuffer: ArrayBuffer[]
     chunksReceived: number
     bytesReceivedLastSecond: number
@@ -112,13 +119,31 @@ export function useWebRTC(
   // ─────────────────────────────────────────────────────────────────────────
   const handleIncomingMessage = useCallback(async (event: MessageEvent) => {
 
+    // ── Binary chunk ────────────────────────────────────────────────────────
     if (event.data instanceof ArrayBuffer) {
       const state = receiverStateRef.current
       if (!state) return
 
-      state.chunkBuffer.push(event.data)
+      let chunkData: ArrayBuffer = event.data
+
+      // Decrypt if the transfer was flagged as encrypted
+      if (state.encrypted) {
+        const key = encryptionKeyRef?.current
+        if (!key) {
+          console.error('[Crypto] Chunk arrived but no decryption key available.')
+          return
+        }
+        try {
+          chunkData = await decryptChunk(key, event.data)
+        } catch (err) {
+          console.error('[Crypto] Decryption failed for chunk:', err)
+          return
+        }
+      }
+
+      state.chunkBuffer.push(chunkData)
       state.chunksReceived++
-      state.bytesReceivedLastSecond += event.data.byteLength
+      state.bytesReceivedLastSecond += chunkData.byteLength
 
       const percentComplete = Math.round(
         (state.chunksReceived / state.totalChunks) * 100
@@ -137,6 +162,7 @@ export function useWebRTC(
       return
     }
 
+    // ── JSON message ─────────────────────────────────────────────────────────
     let message: MetadataMessage | DoneMessage | VerifiedMessage
     try {
       message = JSON.parse(event.data as string)
@@ -145,8 +171,8 @@ export function useWebRTC(
       return
     }
 
+    // ── Metadata ─────────────────────────────────────────────────────────────
     if (message.type === 'metadata') {
-      // ── Metadata arrived — cancel the "silent hang" timeout ──────────
       if (metadataTimeoutRef.current) {
         clearTimeout(metadataTimeoutRef.current)
         metadataTimeoutRef.current = null
@@ -178,6 +204,7 @@ export function useWebRTC(
         fileSize: message.fileSize,
         totalChunks: message.totalChunks,
         expectedHash: message.sha256,
+        encrypted: message.encrypted ?? false,  // backward compat: old senders = false
         chunkBuffer: [],
         chunksReceived: 0,
         bytesReceivedLastSecond: 0,
@@ -186,6 +213,7 @@ export function useWebRTC(
       }
     }
 
+    // ── Done ─────────────────────────────────────────────────────────────────
     if (message.type === 'done') {
       const state = receiverStateRef.current
       if (!state) return
@@ -221,23 +249,20 @@ export function useWebRTC(
       dataChannelRef.current?.send(JSON.stringify(verifiedMsg))
 
       if (verified) {
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = state.fileName
-        a.click()
-        URL.revokeObjectURL(url)
-        console.log('[Transfer] Download triggered.')
+        // Hand the blob to the UI instead of auto-downloading.
+        // Room.tsx will show a download button.
+        onBlobReadyRef.current?.(blob, state.fileName)
       }
 
       receiverStateRef.current = null
     }
 
+    // ── Verified (sender receives this from receiver) ─────────────────────────
     if (message.type === 'verified') {
       const msg = message as VerifiedMessage
       onTransferCompleteRef.current?.(msg.success, lastSentFileNameRef.current)
     }
-  }, [])
+  }, [encryptionKeyRef])
 
   // ─────────────────────────────────────────────────────────────────────────
   // SENDER: send the file over the open data channel
@@ -255,6 +280,11 @@ export function useWebRTC(
     console.log('[Transfer] Computing SHA-256...')
     const sha256 = await computeSHA256(file)
     console.log('[Transfer] SHA-256:', sha256)
+
+    // Check if we have an encryption key
+    const encKey = encryptionKeyRef?.current ?? null
+    const isEncrypted = encKey !== null
+    console.log('[Transfer] Encryption:', isEncrypted ? 'AES-GCM enabled' : 'disabled')
 
     senderStateRef.current = {
       file,
@@ -289,6 +319,7 @@ export function useWebRTC(
       fileSize: file.size,
       totalChunks,
       sha256,
+      encrypted: isEncrypted,   // NEW field
     }
     channel.send(JSON.stringify(metadata))
     console.log('[Transfer] Metadata sent.')
@@ -304,7 +335,13 @@ export function useWebRTC(
         })
       }
 
-      const chunk = await getChunk(file, i)
+      let chunk = await getChunk(file, i)
+
+      // Encrypt chunk if key is available
+      if (encKey) {
+        chunk = await encryptChunk(encKey, chunk)
+      }
+
       channel.send(chunk)
 
       const state = senderStateRef.current
@@ -334,7 +371,7 @@ export function useWebRTC(
     })
     lastSentFileNameRef.current = file.name
     senderStateRef.current = null
-  }, [])
+  }, [encryptionKeyRef])
 
   // ─────────────────────────────────────────────────────────────────────────
   // Shared peer connection setup
@@ -399,9 +436,6 @@ export function useWebRTC(
           console.log('[DataChannel] Open (receiver)')
           onDataChannelOpenRef.current?.(channel)
 
-          // Start the metadata-arrival watchdog.
-          // If no metadata comes within METADATA_TIMEOUT_MS, the sender
-          // probably crashed immediately after connecting.
           metadataTimeoutRef.current = setTimeout(() => {
             console.warn('[Transfer] Metadata timeout — sender may have crashed.')
             onMetadataTimeoutRef.current?.()
@@ -449,10 +483,9 @@ export function useWebRTC(
   }, [setupPeerConnection, sendSignal, handleIncomingMessage])
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Cleanup — safe to call multiple times
+  // Cleanup
   // ─────────────────────────────────────────────────────────────────────────
   const cleanup = useCallback(() => {
-    // Clear the metadata watchdog if it's still pending
     if (metadataTimeoutRef.current) {
       clearTimeout(metadataTimeoutRef.current)
       metadataTimeoutRef.current = null

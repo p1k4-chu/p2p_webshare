@@ -4,6 +4,7 @@ import { useSignaling } from '../hooks/useSignaling'
 import { useWebRTC } from '../hooks/useWebRTC'
 import type { TransferProgress } from '../hooks/useWebRTC'
 import { TransferProgressPanel } from '../components/TransferProgressPanel'
+import { importKeyFromBase64 } from '../utils/crypto'
 
 type Status =
   | 'connecting' | 'handshaking' | 'connected'
@@ -16,12 +17,34 @@ export default function Room() {
   const [progress, setProgress] = useState<TransferProgress | null>(null)
   const [transferError, setTransferError] = useState('')
   const [tabWarning, setTabWarning] = useState(false)
-
-  // "Still waiting…" hint — fires if handshaking takes >10 s
-  const handshakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [slowHandshake, setSlowHandshake] = useState(false)
+  const handshakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Visibility warning during active receive
+  // Holds the ready-to-download blob after transfer + verification
+  const [downloadBlob, setDownloadBlob] = useState<{ blob: Blob; fileName: string } | null>(null)
+
+  // Encryption key — parsed from URL hash once on mount
+  const encryptionKeyRef = useRef<CryptoKey | null>(null)
+  const [isEncrypted, setIsEncrypted] = useState(false)
+
+  // Parse the key from URL hash on mount
+  useEffect(() => {
+    const hash = window.location.hash // e.g. "#key=base64string"
+    const match = hash.match(/[#&]key=([^&]+)/)
+    if (match) {
+      const keyBase64 = match[1]
+      setIsEncrypted(true)
+      importKeyFromBase64(keyBase64)
+        .then((key) => {
+          encryptionKeyRef.current = key
+          console.log('[Crypto] Decryption key loaded from URL hash.')
+        })
+        .catch((err) => {
+          console.error('[Crypto] Failed to import key from URL hash:', err)
+        })
+    }
+  }, [])
+
   useEffect(() => {
     const handleVisibility = () => {
       if (
@@ -53,6 +76,7 @@ export default function Room() {
   })
 
   const { handleSignal, cleanup } = useWebRTC(sendSignal, {
+    encryptionKeyRef,
     onConnectionStateChange: (state) => {
       if (state === 'disconnected' || state === 'failed') {
         setStatus('disconnected')
@@ -60,7 +84,6 @@ export default function Room() {
       }
     },
     onDataChannelOpen: () => {
-      // Cancel slow-handshake hint — we're actually connected now
       if (handshakeTimerRef.current) {
         clearTimeout(handshakeTimerRef.current)
         handshakeTimerRef.current = null
@@ -88,6 +111,10 @@ export default function Room() {
       setStatus('timeout')
       cleanup()
     },
+    // NEW: blob is ready — store it for the download button
+    onBlobReady: (blob, fileName) => {
+      setDownloadBlob({ blob, fileName })
+    },
   })
 
   useEffect(() => {
@@ -95,7 +122,6 @@ export default function Room() {
     joinRoom(roomId)
     setStatus('handshaking')
 
-    // If still handshaking after 10 s, show a nudge
     handshakeTimerRef.current = setTimeout(() => {
       setSlowHandshake(true)
     }, 10_000)
@@ -106,13 +132,23 @@ export default function Room() {
     }
   }, [roomId])
 
+  const handleDownload = () => {
+    if (!downloadBlob) return
+    const url = URL.createObjectURL(downloadBlob.blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = downloadBlob.fileName
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
   const statusConfig: Record<Status, { color: string; text: string }> = {
     connecting:   { color: 'bg-yellow-400 animate-pulse', text: 'Connecting to room...' },
     handshaking:  { color: 'bg-blue-400 animate-pulse',   text: 'Room found — establishing secure connection...' },
     connected:    { color: 'bg-green-400 animate-pulse',  text: 'Connected! Waiting for transfer to begin...' },
     receiving:    { color: 'bg-blue-400 animate-pulse',   text: 'Receiving file...' },
     verifying:    { color: 'bg-yellow-400 animate-pulse', text: 'Verifying file integrity (SHA-256)...' },
-    done:         { color: 'bg-green-400',                text: 'Transfer complete! Your download has started.' },
+    done:         { color: 'bg-green-400',                text: 'Transfer complete! File is ready to download.' },
     error:        { color: 'bg-red-400',                  text: transferError || 'Transfer failed.' },
     disconnected: { color: 'bg-red-400',                  text: 'Sender has disconnected.' },
     'not-found':  { color: 'bg-red-400',                  text: 'This link has expired or the sender has left.' },
@@ -132,7 +168,10 @@ export default function Room() {
           Room: <span className="text-indigo-400 font-mono">{roomId}</span>
         </p>
 
-        {/* Tab-hidden warning */}
+        {isEncrypted && (
+          <p className="text-xs text-indigo-400">🔐 End-to-end encrypted with AES-256-GCM</p>
+        )}
+
         {tabWarning && (
           <div className="bg-yellow-900/50 border border-yellow-600 rounded-xl px-4 py-3 text-yellow-300 text-sm">
             ⚠️ Keep this tab active during transfer — browsers may throttle background tabs.
@@ -143,14 +182,12 @@ export default function Room() {
           <div className={`w-4 h-4 rounded-full mx-auto ${statusConfig[status].color}`} />
           <p className="text-lg font-medium">{statusConfig[status].text}</p>
 
-          {/* Slow handshake nudge */}
           {slowHandshake && status === 'handshaking' && (
             <p className="text-xs text-gray-500">
               Still waiting… make sure the sender has the link open and hasn't closed the tab.
             </p>
           )}
 
-          {/* Actionable guidance for terminal failure states */}
           {status === 'not-found' && (
             <p className="text-sm text-gray-400">
               Ask the sender for a new link — this room no longer exists.
@@ -165,6 +202,16 @@ export default function Room() {
             <p className="text-sm text-gray-400">
               Try refreshing this page. If the problem persists, ask the sender for a new link.
             </p>
+          )}
+
+          {/* Download button — appears once file is verified and ready */}
+          {status === 'done' && downloadBlob && (
+            <button
+              onClick={handleDownload}
+              className="w-full bg-green-600 hover:bg-green-500 text-white font-semibold py-3 rounded-xl transition-colors mt-2"
+            >
+              ⬇ Save file {downloadBlob.fileName}
+            </button>
           )}
         </div>
 
